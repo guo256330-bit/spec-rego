@@ -25,8 +25,17 @@ export function checkRecursion(program) {
 defineStage('recursion', checkRecursion);
 
 onStageError((stage, error, program) => {
-  if (stage !== 'modules' || error?.code !== CODES.recursion) return false;
   if (program.tree === null || program.tree === undefined) return false;
-  checkRuleConflicts(program);
-  return true;
+  if (stage === 'modules' && error?.code === CODES.recursion) {
+    checkRuleConflicts(program);
+    return true;
+  }
+  // OPA checks recursion before an unused `some`/`every` declaration and before a local shadowing
+  // `input`/`data`: those refusals stand only when nothing is recursive.
+  const message = error?.errors?.[0]?.message ?? '';
+  if (((stage === 'declarations' || stage === 'locals' || stage === 'modules') && /^declared var .+ unused$/.test(message))
+    || ((stage === 'modules' || stage === 'locals') && /^variables must not shadow (input|data) /.test(message))) {
+    checkRecursion(program);
+  }
+  return false;
 });

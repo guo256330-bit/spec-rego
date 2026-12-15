@@ -237,3 +237,48 @@ test('what precedes recursion: unsafe vars, undefined functions and conflicts wi
     recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
   ]);
 });
+
+test('`==` binds nothing, a template is a call, and a ground collection segment selects nothing', () => {
+  assert.deepEqual(errorsOf(['package test\np if q\nq if { x == "p"; y := data.test[x] }'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.q -> data.test.p (data.test[x] in data.test.q refers to data.test.p if x is "p")'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] refers to data.test.p if x is "p")'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if q\nq if { x := $"p"; y := data.test[x] }'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.q -> data.test.p (data.test[x] in data.test.q refers to data.test.p if x is "p" (x is computed by internal.template_string))'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] refers to data.test.p if x is "p" (x is computed by internal.template_string))'),
+  ]);
+  assert.equal(run(['package test\np if { y := data.test[["p"]] }'], 'data.test.p'), '[]');
+  assert.equal(run(['package test\np if { y := data.test[{"a": 1}] }'], 'data.test.p'), '[]');
+});
+
+test('a hoisted segment is named by its local, counted as OPA counts its rewrites', () => {
+  assert.deepEqual(errorsOf(['package test\np if data.test[upper(input.k)]'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local0__] refers to data.test.p if __local0__ is "p" (__local0__ is computed by upper))'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { y := data.test[f(1)] }\nf(a) := "p"'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local2__] refers to data.test.p if __local2__ is "p")'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { a := 1; y := data.test[upper(input.k)] }'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local2__] refers to data.test.p if __local2__ is "p" (__local2__ is computed by upper))'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { y := data.test[input.k + 1] }'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local1__] could refer to data.test.p)'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if q\nq if { y := data.test[r] }\nr := "p"'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.q -> data.test.p (data.test[data.test.r] in data.test.q refers to data.test.p if data.test.r is "p" (rule values aren\'t known at compile time))'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[data.test.r] refers to data.test.p if data.test.r is "p" (rule values aren\'t known at compile time))'),
+  ]);
+});
+
+test('the `some k, v in domain` key var stays dynamic, and recursion precedes an unused declaration', () => {
+  assert.deepEqual(errorsOf(['package test\np if q\nq if { some k, v in {"p": 1, "r": 2}; y := data.test[k] }\nr := 1'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.q -> data.test.p (data.test[k] in data.test.q refers to data.test.p if k is "p")'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[k] refers to data.test.p if k is "p")'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { some x; y := p }'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { input := "p"; y := data.test[input] }'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
+  ]);
+});

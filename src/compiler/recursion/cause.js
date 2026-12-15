@@ -10,7 +10,6 @@ import { refText, ruleText, termText } from './text.js';
 
 const MAX_ORIGIN_MEMBERS = 5;
 
-/** Whether two terms are the same term: a variable by name, a scalar by value, anything else by its text. */
 function termsEqual(a, b) {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'Var') return a.name === b.name;
@@ -34,7 +33,6 @@ export function causeConditions(refTerms, targetTerms, positions) {
   return { conds, ok: true };
 }
 
-/** The scalar kinds `type` (a catalogue result type) admits, or null when it admits anything. */
 function admittedKinds(type) {
   const kinds = new Set();
   const stack = [type];
@@ -51,7 +49,6 @@ function admittedKinds(type) {
   return kinds;
 }
 
-/** Whether the builtin `name` may return `value`: an unknown builtin, or a result that admits it, may. */
 export function builtinMayReturn(name, value) {
   const entry = catalogueEntry(name);
   if (entry === undefined || entry.decl?.result === null || entry.decl?.result === undefined) return true;
@@ -61,19 +58,16 @@ export function builtinMayReturn(name, value) {
   return ['null', 'boolean', 'number', 'string'].includes(kind) ? kinds.has(kind) : true;
 }
 
-/** Whether `term` is a ref rooted at `root` (`input` or `data`). */
 function isRootRef(term, root) {
   return term.head?.kind === 'Var' && term.head.name === root;
 }
 
-/** The constant prefix of `term` as terms: the head and the scalar segments ahead of the first dynamic one. */
 function constPrefixTerms(term) {
   const terms = [term.head];
   for (const seg of term.path) { if (seg.kind !== 'Scalar') break; terms.push(seg); }
   return terms;
 }
 
-/** The collection `term` resolves to through `ctx`'s bindings, or nothing when it does not resolve to one. */
 function collectionValue(term, ctx, depth) {
   let current = term;
   let walked = depth;
@@ -90,7 +84,6 @@ function collectionValue(term, ctx, depth) {
   return isArray(value) || isSet(value) || isObject(value) ? { ok: true, value } : { ok: false };
 }
 
-/** Where `name` comes from in `ctx`, following its bindings, or null when its origin is not known. */
 function resolveOrigin(name, depth, ctx) {
   if (depth > ctx.bodyLength) return null;
   if (ctx.outputs.has(name)) return { kind: 'builtin', builtin: ctx.outputs.get(name) };
@@ -104,7 +97,6 @@ function resolveOrigin(name, depth, ctx) {
   return null;
 }
 
-/** Where an equality-bound variable's value comes from: a chained var, a builtin call, or a ref. */
 function resolveBindingOrigin(term, depth, ctx) {
   if (term.kind === 'Var') return resolveOrigin(term.name, depth + 1, ctx);
   if (term.kind === 'Call') {
@@ -113,10 +105,10 @@ function resolveBindingOrigin(term, depth, ctx) {
     return called !== null && catalogueEntry(called) !== undefined ? { kind: 'builtin', builtin: called } : null;
   }
   if (term.kind === 'Ref') return resolveRefOrigin(term, depth, ctx);
+  if (term.kind === 'Template') return { kind: 'builtin', builtin: 'internal.template_string' };
   return null;
 }
 
-/** Where a ref value comes from: input, another rule, or a collection it indexes into (`undefined`: none). */
 function resolveRefOrigin(term, depth, ctx) {
   if (isRootRef(term, 'input')) return { kind: 'input', refTerms: constPrefixTerms(term) };
   if (isRootRef(term, 'data')) return { kind: 'rule', refTerms: constPrefixTerms(term) };
@@ -127,7 +119,6 @@ function resolveRefOrigin(term, depth, ctx) {
   return undefined;
 }
 
-/** Where a `some x in domain` variable comes from: the domain, as OPA rewrites it to equalities. */
 function resolveSomeOrigin(domain, depth, ctx) {
   if (domain.kind === 'Var') return resolveOrigin(domain.name, depth + 1, ctx);
   if (domain.kind === 'Ref') {
@@ -145,7 +136,6 @@ function resolveSomeOrigin(domain, depth, ctx) {
   return null;
 }
 
-/** The origins a rule's head gives its variables: ref and key variables are keys, argument variables are arguments. */
 function scanHeadOrigins(rule) {
   const head = new Map();
   for (const seg of rule.ref.path) {
@@ -158,28 +148,26 @@ function scanHeadOrigins(rule) {
   return head;
 }
 
-/** An equality's bindings, first wins: a variable on either side is bound to the other side. */
 function recordEquality(term, bindings, some) {
   const [left, right] = term.args;
   if (left.kind === 'Var' && !bindings.has(left.name) && !some.has(left.name)) bindings.set(left.name, right);
   if (right.kind === 'Var' && !bindings.has(right.name) && !some.has(right.name)) bindings.set(right.name, left);
 }
 
-/** A `some x in domain` / `some k, v in domain` ahead of the ref: each var ranges over the domain. */
+/** A `some x in domain` ahead of the ref: the value var ranges over the domain (the key var has no origin). */
 function recordSomeIn(literal, some, bindings) {
-  for (const term of [literal.value, literal.key]) {
+  for (const term of [literal.value]) {
     if (term?.kind === 'Var' && !some.has(term.name) && !bindings.has(term.name)) some.set(term.name, literal.domain);
   }
 }
 
-/** One body literal's contribution to `bindings` and `outputs`: an equality binds, a builtin call outputs. */
 function scanLiteral(literal, bindings, outputs, some) {
   if (literal.negated || (literal.with ?? []).length > 0) return;
   if (literal.kind !== 'Expr') return;
   const term = literal.term;
   if (term.kind !== 'Call') return;
   const name = callName(term);
-  if (name !== null && (name === 'assign' || name === 'eq' || name === 'equal') && term.args.length === 2) {
+  if (name !== null && (name === 'assign' || name === 'eq') && term.args.length === 2) {
     recordEquality(term, bindings, some);
     return;
   }
@@ -190,7 +178,6 @@ function scanLiteral(literal, bindings, outputs, some) {
   if (last.kind === 'Var') outputs.set(last.name, name);
 }
 
-/** The bindings and builtin outputs of `rule`'s body ahead of `at`, and the origins its head gives its vars. */
 function scanOrigins(rule, at, body) {
   const ordered = body ?? rule.body ?? [];
   const bindings = new Map();
@@ -207,7 +194,6 @@ function scanOrigins(rule, at, body) {
   return { bindings, outputs, some, head: scanHeadOrigins(rule), bodyLength: ordered.length };
 }
 
-/** Where the variables of `selTerms` come from in `variant`'s rule ahead of `at`, each by name. */
 export function varOrigins(variant, at, selTerms, body) {
   const ctx = scanOrigins(variant.rule, at, body);
   const origins = new Map();
@@ -220,10 +206,14 @@ export function varOrigins(variant, at, selTerms, body) {
   return origins;
 }
 
-/** The note on where `cond`'s variable comes from, or '' when it has no origin to note. */
 export function originNote(edge, sourceNode, cond) {
   const term = edge.srcTerms[cond.pos];
   if (term === undefined) return '';
+  if (term.kind === 'Call' || term.kind === 'Template') {
+    const builtin = term.kind === 'Template' ? 'internal.template_string' : callName(term);
+    if (builtin === null || catalogueEntry(builtin) === undefined) return '';
+    return `${termText(term, edge.hoisted)} is computed by ${builtin}`;
+  }
   if (term.kind === 'Ref') {
     return isRootRef(term, 'data') ? "rule values aren't known at compile time" : '';
   }
@@ -241,17 +231,22 @@ export function originNote(edge, sourceNode, cond) {
     return `${name} is one of ${textOf(origin.collection)}`;
   }
   if (origin.kind === 'builtin') return `${name} is computed by ${origin.builtin}`;
-  const rule = ruleText(sourceNode.module, sourceNode.rule, sourceNode.locals);
+  const rule = ruleText(sourceNode.module, sourceNode.headRule ?? sourceNode.rule, sourceNode.locals);
   if (origin.kind === 'headKey') return `${name} is a key of ${rule}`;
   if (origin.kind === 'headArg') return `${name} is an argument of ${rule}`;
   return '';
 }
 
-/** The first condition a ref's origin rules out, or null when every condition may hold. */
 export function uncheckedCondition(edge, conds) {
   for (const cond of conds) {
     const term = edge.srcTerms[cond.pos];
-    if (term === undefined || term.kind !== 'Var') continue;
+    if (term === undefined) continue;
+    if (term.kind === 'Call' || term.kind === 'Template') {
+      const builtin = term.kind === 'Template' ? 'internal.template_string' : callName(term);
+      if (builtin !== null && !builtinMayReturn(builtin, cond.value.value)) return cond;
+      continue;
+    }
+    if (term.kind !== 'Var') continue;
     const origin = edge.origins.get(term.name);
     if (origin === undefined) continue;
     if (origin.kind === 'collection') {
@@ -275,7 +270,7 @@ export function dynamicCause(causeOf, path) {
     if (edge === null) continue;
     const target = path[i];
     const refTerms = edge.srcTerms.slice(0, Math.min(edge.srcTerms.length, target.refTerms.length));
-    let out = ` (${refText(refTerms)}`;
+    let out = ` (${refText(refTerms, edge.hoisted)}`;
     if (i > 1) out += ` in ${path[i - 1].name}`;
     const positions = [];
     selectsRule(edge.selTerms, target.refTerms, edge.bound, positions);
@@ -287,7 +282,7 @@ export function dynamicCause(causeOf, path) {
       out += ` refers to ${target.name}`;
       conds.forEach((cond, index) => {
         out += index === 0 ? ' if ' : ' and ';
-        out += `${termText(cond.term)} is ${termText(cond.value)}`;
+        out += `${termText(cond.term, edge.hoisted)} is ${termText(cond.value)}`;
         const note = originNote(edge, path[i - 1], cond);
         if (note !== '') out += ` (${note})`;
       });

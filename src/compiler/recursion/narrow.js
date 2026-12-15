@@ -4,9 +4,11 @@
 // ref dynamic. A term is constant only when it is ground — a variable inside a collection is not resolved into
 // it, exactly as OPA's termValues falls back on ast.IsConstant. `some x in domain` counts as a binding too:
 // OPA rewrites it to equalities before checkRecursion, so the value var ranges over the domain's members and
-// the key var over its keys; a bare `x in domain` does not bind for narrowing (it stays a call).
+// the key var does not narrow (it stays dynamic); a bare `x in domain` does not bind either (it stays a call).
+// A template is a call of internal.template_string, never a constant, and a ground collection segment
+// selects only a rule segment of the same value.
 
-import { isInteger, num, toBigInt } from '../../core/number.js';
+import { isInteger, toBigInt } from '../../core/number.js';
 import { textOf } from '../../core/text.js';
 import { arrayOf, equal, isArray, isNumber, isObject, isSet, objectOf, setOf } from '../../core/value.js';
 
@@ -16,6 +18,13 @@ const MAX_EXPANSION = 64;
 export function scalarEqual(a, b) {
   if (isNumber(a) && isNumber(b)) return a.text === b.text;
   return equal(a, b);
+}
+
+/** The name `term` declares or reads as a variable: a Var, or a bare root document a local shadows. */
+export function varName(term) {
+  if (term?.kind === 'Var') return term.name;
+  if (term?.kind === 'Ref' && term.path.length === 0 && term.head?.kind === 'Var') return term.head.name;
+  return null;
 }
 
 /** The value of a ground term, or nothing when it holds a variable, a ref or a call. */
@@ -41,29 +50,15 @@ export function groundValue(term) {
     }
     return { ok: true, value: objectOf(pairs) };
   }
-  if (term.kind === 'Template') {
-    let out = '';
-    for (const part of term.parts) {
-      if (typeof part === 'string') {
-        out += part;
-        continue;
-      }
-      if (part.kind === 'Scalar' && typeof part.value === 'string') {
-        out += part.value;
-        continue;
-      }
-      return { ok: false };
-    }
-    return { ok: true, value: out };
-  }
   return { ok: false };
 }
 
 /** The constant values `term` can take: a variable from `known`, a ref by following it, a ground term as itself. */
 export function termValues(term, known) {
   if (term === null || term === undefined || typeof term !== 'object') return { ok: false, values: [] };
-  if (term.kind === 'Var') {
-    const values = known.get(term.name);
+  const name = varName(term);
+  if (name !== null) {
+    const values = known.get(name);
     return values === undefined ? { ok: false, values: [] } : { ok: true, values };
   }
   if (term.kind === 'Ref') return refValues(term, known);
@@ -125,14 +120,6 @@ export function callName(term) {
   return null;
 }
 
-/** The keys of `value` a key variable ranges over: array indices, object keys, set members. */
-function domainKeys(value) {
-  if (isArray(value)) return value.map((_, i) => num(i));
-  if (isObject(value)) return value.entries().map(([key]) => key);
-  if (isSet(value)) return [...value.values()];
-  return null;
-}
-
 /** The bindings `some x in domain` / `some k, v in domain` gives, or [] when the domain does not resolve. */
 function someInBindings(literal, known) {
   const domain = termValues(literal.domain, known);
@@ -142,11 +129,6 @@ function someInBindings(literal, known) {
     const members = [];
     for (const value of domain.values) members.push(...(valueMembers(value) ?? []));
     out.push({ name: literal.value.name, values: members });
-  }
-  if (literal.key?.kind === 'Var') {
-    const keys = [];
-    for (const value of domain.values) keys.push(...(domainKeys(value) ?? []));
-    out.push({ name: literal.key.name, values: keys });
   }
   return out;
 }
@@ -183,21 +165,23 @@ function addSomeIn(literal, i, known, bindings) {
   }
 }
 
-/** The single binding an `x := value` / `x == value` / `x = value` literal gives, if any. */
+/** The single binding an `x := value` / `x = value` literal gives, if any (`x == value` binds nothing). */
 function equalityBinding(literal, known) {
   if (literal.kind !== 'Expr') return null;
   const term = literal.term;
   if (term.kind !== 'Call' || term.args?.length !== 2) return null;
   const name = callName(term);
-  if (name !== 'assign' && name !== 'eq' && name !== 'equal') return null;
+  if (name !== 'assign' && name !== 'eq') return null;
   const [left, right] = term.args;
-  if (left.kind === 'Var') {
+  const leftName = varName(left);
+  if (leftName !== null) {
     const values = termValues(right, known);
-    if (values.ok) return [left.name, values.values];
+    if (values.ok) return [leftName, values.values];
   }
-  if (right.kind === 'Var') {
+  const rightName = varName(right);
+  if (rightName !== null) {
     const values = termValues(left, known);
-    if (values.ok) return [right.name, values.values];
+    if (values.ok) return [rightName, values.values];
   }
   return null;
 }
@@ -250,7 +234,9 @@ export function maySelect(ref, ruleRef) {
   for (let i = 1; i < count; i += 1) {
     const term = ref[i];
     const ruleTerm = ruleRef[i];
-    if (term.kind === 'Scalar' && ruleTerm.kind === 'Scalar' && !scalarEqual(term.value, ruleTerm.value)) return false;
+    const ground = groundValue(term);
+    const ruleGround = groundValue(ruleTerm);
+    if (ground.ok && ruleGround.ok && !scalarEqual(ground.value, ruleGround.value)) return false;
   }
   return true;
 }

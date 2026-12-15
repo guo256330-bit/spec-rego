@@ -7,8 +7,9 @@ import { CODES } from '../../core/errors.js';
 import { compareStrings } from '../../core/value.js';
 import { orderedModules } from '../safety/vars.js';
 import { dynamicCause, varOrigins } from './cause.js';
+import { programLocals } from './locals.js';
 import { expandRefVars, knownBefore, maySelect, orderedBindings, selectsRule } from './narrow.js';
-import { headLocalNames, ruleText } from './text.js';
+import { ruleText } from './text.js';
 
 /** The terms of a rule's full ref: `data`, the package as scalars, the name, then the head ref's segments. */
 function ruleTermsOf(module, rule) {
@@ -16,12 +17,10 @@ function ruleTermsOf(module, rule) {
   return [{ kind: 'Scalar', value: 'data' }, ...pkg, { kind: 'Scalar', value: rule.ref.head.name }, ...rule.ref.path];
 }
 
-/** The terms of a `data` ref: the `data` head, then the ref's segments. */
 function refTermsOf(ref) {
   return [{ kind: 'Scalar', value: 'data' }, ...ref.path];
 }
 
-/** The line a rule starts on: its own, or where its text starts in the module for an else variant. */
 function lineOf(module, rule, headRule) {
   if (Number.isInteger(rule.line)) return rule.line;
   const at = module.text?.indexOf(rule.text) ?? -1;
@@ -29,7 +28,6 @@ function lineOf(module, rule, headRule) {
   return module.text.slice(0, at).split('\n').length;
 }
 
-/** Whether `text` may start or end at `at` in `source`: not inside another identifier. */
 function atBoundary(source, at, len) {
   const ident = (c) => c !== '' && /[A-Za-z0-9_$]/.test(c);
   return !ident(at > 0 ? source[at - 1] : '') && !ident(at + len < source.length ? source[at + len] : '');
@@ -73,10 +71,10 @@ function sourceOrder(body, rule, module) {
   return scored.map((s) => s.literal);
 }
 
-/** A graph node: a rule definition or an else variant, with the head rule it belongs to. */
 function makeNode(entry, rule, headRule, locals) {
   return {
     rule,
+    headRule,
     module: entry.mod,
     locals,
     file: entry.file,
@@ -87,9 +85,8 @@ function makeNode(entry, rule, headRule, locals) {
   };
 }
 
-/** One node per rule definition and else variant, in module and source order. */
 function buildNodes(program) {
-  const locals = headLocalNames(program.modules);
+  const locals = new Map();
   const variants = [];
   const heads = [];
   for (const entry of orderedModules(program.modules)) {
@@ -110,12 +107,10 @@ function buildNodes(program) {
   return { variants, heads };
 }
 
-/** The terms a rule's head is made of: its ref, key, value and arguments. */
 function headRoots(rule) {
   return [rule.ref, rule.key, rule.value, ...(rule.args ?? [])].filter((term) => term !== null && term !== undefined);
 }
 
-/** The `with` targets of `body`: a target is never a dependency, so it is never walked into. */
 function withTargets(body) {
   const targets = new Set();
   for (const literal of body) {
@@ -128,6 +123,12 @@ function withTargets(body) {
 function variantRefs(variant) {
   const body = variant.orderedBody ?? variant.rule.body ?? [];
   const targets = withTargets(body);
+  // A bare root document on an assignment's left (`data := 2`) declares a local; it is no dependency.
+  walk(body, (node) => {
+    if (node.kind === 'Call' && node.args?.length === 2
+      && (node.target?.name === 'assign' || node.fn?.head?.name === 'assign')) targets.add(node.args[0]);
+    return undefined;
+  });
   const found = [];
   const collect = (at) => (node) => {
     if (targets.has(node)) return false;
@@ -145,12 +146,12 @@ function variantRefs(variant) {
  *  so a variable that only appears inside one is not a variable of the rule outside it. */
 const SCOPED = new Set(['ArrayCompr', 'SetCompr', 'ObjectCompr', 'Every']);
 
-/** The variables in scope ahead of `at`: the head's, and the body expressions ahead of it. */
 function varsBefore(variant, at) {
   const names = new Set();
   const collect = (node) => {
     if (SCOPED.has(node.kind)) return false;
     if (node.kind === 'Var') names.add(node.name);
+    if (node.kind === 'Ref' && node.path.length === 0 && node.head?.kind === 'Var') names.add(node.head.name);
     return undefined;
   };
   walk(headRoots(variant.rule), collect);
@@ -159,7 +160,6 @@ function varsBefore(variant, at) {
   return names;
 }
 
-/** The dependencies of one ref: an edge to every head it may select, static where it must select it. */
 function refDeps(variant, ref, at, heads, addEdge, ctx) {
   const refTerms = refTermsOf(ref);
   const deps = [];
@@ -176,7 +176,7 @@ function refDeps(variant, ref, at, heads, addEdge, ctx) {
   if (!ctx.boundByAt.has(at)) ctx.boundByAt.set(at, varsBefore(variant, at));
   const known = ctx.knownByAt.get(at);
   const bound = ctx.boundByAt.get(at);
-  const expanded = known.size === 0 ? [refTerms] : expandRefVars(refTerms, known);
+  const expanded = expandRefVars(refTerms, known);
   const selTerms = expanded.length === 1 ? expanded[0] : refTerms;
   for (const terms of expanded) {
     for (const head of heads) {
@@ -189,7 +189,6 @@ function refDeps(variant, ref, at, heads, addEdge, ctx) {
   return deps;
 }
 
-/** The dependencies of a variant, in ref order, with the bindings cached per expression. */
 function collectDeps(variant, heads, addEdge) {
   const ctx = { bindings: null, knownByAt: new Map(), boundByAt: new Map() };
   const deps = [];
@@ -197,7 +196,6 @@ function collectDeps(variant, heads, addEdge) {
   return deps;
 }
 
-/** The adjacency of every variant, neighbours in program order so a cycle is reported the same way each run. */
 function buildEdges(variants, heads) {
   const adj = new Map(variants.map((variant) => [variant, []]));
   const addEdge = (from, to) => {
@@ -210,7 +208,6 @@ function buildEdges(variants, heads) {
   return adj;
 }
 
-/** The dynamic causes of a variant: the first dynamic ref that may select each target, its heads grouped. */
 function buildDynamics(variants) {
   for (const variant of variants) {
     const staticHeads = new Set();
@@ -233,7 +230,7 @@ function buildDynamics(variants) {
         last.heads.push(dep.head);
       }
     }
-    for (const ref of dynamicRefs) ref.origins = varOrigins(variant, ref.at, ref.selTerms, variant.orderedBody);
+    for (const ref of dynamicRefs) { ref.origins = varOrigins(variant, ref.at, ref.selTerms, variant.orderedBody); ref.hoisted = variant.hoisted; }
     const causes = new Map();
     for (let i = dynamicRefs.length - 1; i >= 0; i -= 1) {
       const ref = dynamicRefs[i];
@@ -245,7 +242,6 @@ function buildDynamics(variants) {
   }
 }
 
-/** A path from `start` to `target`, or null: the first neighbour that is the target, else the first that leads to it. */
 function dfsPath(adj, causeOf, start, target, staticOnly) {
   const visited = new Set();
   const visit = (node) => {
@@ -262,7 +258,6 @@ function dfsPath(adj, causeOf, start, target, staticOnly) {
   return visit(start);
 }
 
-/** The recursion of one rule, or null: a static path when one exists, else the dynamic path and its cause. */
 function checkSelfPath(variant, adj, causeOf) {
   const path = dfsPath(adj, causeOf, variant, variant, false);
   if (path === null) return null;
@@ -273,11 +268,16 @@ function checkSelfPath(variant, adj, causeOf) {
   return { chain: path, kind: 'may be recursive', cause: dynamicCause(causeOf, path) };
 }
 
-/** Every recursion error of `program`, in location order: one per rule that can reach itself. */
 export function buildGraphErrors(program) {
   const { variants, heads } = buildNodes(program);
   for (const variant of variants) {
     variant.orderedBody = sourceOrder(variant.rule.body ?? [], variant.rule, variant.module);
+  }
+  const { head, hoisted } = programLocals(program, variants);
+  for (const variant of variants) {
+    variant.locals = head;
+    variant.hoisted = hoisted;
+    variant.name = ruleText(variant.module, variant.headRule, head);
   }
   const adj = buildEdges(variants, heads);
   buildDynamics(variants);

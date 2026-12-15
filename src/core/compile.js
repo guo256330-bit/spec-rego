@@ -21,6 +21,28 @@ export function onStageError(review) {
   reviews.push(review);
 }
 
+const isUnusedDeclared = (error) => /^declared var .+ unused$/.test(error?.errors?.[0]?.message ?? '');
+
+/**
+ * Whether some review swallows the stage `name`'s `error`. OPA reports an unused declared variable only
+ * after recursion, so a review throwing that refusal does not end the asking: a later review's recursion
+ * error stands in its place, and the unused refusal stands otherwise.
+ */
+function reviewed(name, error, program) {
+  let pending = null;
+  for (const review of reviews) {
+    try {
+      if (review(name, error, program) === true) return true;
+    } catch (thrown) {
+      if (pending === null && isUnusedDeclared(error) && isUnusedDeclared(thrown)) pending = thrown;
+      else if (pending !== null && thrown?.code !== 'rego_recursion_error') throw pending;
+      else throw thrown;
+    }
+  }
+  if (pending !== null) throw pending;
+  return false;
+}
+
 const finishers = [];
 
 /** Registers `finish(program)`, run once every stage has passed: a last rewrite of the compiled program. */
@@ -43,7 +65,7 @@ export function compileProgram(modules, query) {
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      if (!reviewed(name, error, program)) throw error;
     }
   }
   for (const finish of finishers) finish(program);
