@@ -29,6 +29,50 @@ function lineOf(module, rule, headRule) {
   return module.text.slice(0, at).split('\n').length;
 }
 
+/** Whether `text` may start or end at `at` in `source`: not inside another identifier. */
+function atBoundary(source, at, len) {
+  const ident = (c) => c !== '' && /[A-Za-z0-9_$]/.test(c);
+  return !ident(at > 0 ? source[at - 1] : '') && !ident(at + len < source.length ? source[at + len] : '');
+}
+
+/**
+ * The body's literals in source order. The safety stage reorders bodies, and not as OPA's reorderBodyForSafety
+ * does: it moves a ref ahead of a bare `in`, a negation or a call argument that mentions its variable, while
+ * OPA keeps the binder ahead of the ref — and OPA's varsBefore/knownBefore read the order the binder stands
+ * in. The rule's text still holds the literals in source order, so each is placed by the offset of its text;
+ * a literal an earlier stage introduced (its text is nowhere in the source) keeps its relative order, last.
+ */
+function sourceOrder(body, rule, module) {
+  const source = rule.text ?? module?.text ?? '';
+  if (source.length === 0 || body.length < 2) return [...body];
+  const used = new Set();
+  const scored = body.map((literal, index) => {
+    const text = literal.text ?? '';
+    let offset = -1;
+    if (text.length > 0) {
+      let from = 0;
+      while (from < source.length) {
+        const found = source.indexOf(text, from);
+        if (found < 0) break;
+        if (!used.has(found) && atBoundary(source, found, text.length)) {
+          offset = found;
+          break;
+        }
+        from = found + 1;
+      }
+    }
+    if (offset >= 0) used.add(offset);
+    return { literal, offset, index };
+  });
+  scored.sort((a, b) => {
+    if (a.offset >= 0 && b.offset >= 0) return a.offset - b.offset || a.index - b.index;
+    if (a.offset >= 0) return -1;
+    if (b.offset >= 0) return 1;
+    return a.index - b.index;
+  });
+  return scored.map((s) => s.literal);
+}
+
 /** A graph node: a rule definition or an else variant, with the head rule it belongs to. */
 function makeNode(entry, rule, headRule, locals) {
   return {
@@ -82,7 +126,7 @@ function withTargets(body) {
 
 /** The `data` refs a variant depends on, each with the body expression it stands in — body first, then head. */
 function variantRefs(variant) {
-  const body = variant.rule.body ?? [];
+  const body = variant.orderedBody ?? variant.rule.body ?? [];
   const targets = withTargets(body);
   const found = [];
   const collect = (at) => (node) => {
@@ -97,15 +141,20 @@ function variantRefs(variant) {
   return found;
 }
 
+/** A comprehension or `every` body is its own scope: OPA renames its variables apart before checkRecursion,
+ *  so a variable that only appears inside one is not a variable of the rule outside it. */
+const SCOPED = new Set(['ArrayCompr', 'SetCompr', 'ObjectCompr', 'Every']);
+
 /** The variables in scope ahead of `at`: the head's, and the body expressions ahead of it. */
 function varsBefore(variant, at) {
   const names = new Set();
   const collect = (node) => {
+    if (SCOPED.has(node.kind)) return false;
     if (node.kind === 'Var') names.add(node.name);
     return undefined;
   };
   walk(headRoots(variant.rule), collect);
-  const body = variant.rule.body ?? [];
+  const body = variant.orderedBody ?? variant.rule.body ?? [];
   for (let i = 0; i < Math.min(at, body.length); i += 1) walk([body[i]], collect);
   return names;
 }
@@ -122,7 +171,7 @@ function refDeps(variant, ref, at, heads, addEdge, ctx) {
     }
     return deps;
   }
-  if (ctx.bindings === null) ctx.bindings = orderedBindings(variant.rule.body ?? []);
+  if (ctx.bindings === null) ctx.bindings = orderedBindings(variant.orderedBody ?? variant.rule.body ?? []);
   if (!ctx.knownByAt.has(at)) ctx.knownByAt.set(at, knownBefore(ctx.bindings, at));
   if (!ctx.boundByAt.has(at)) ctx.boundByAt.set(at, varsBefore(variant, at));
   const known = ctx.knownByAt.get(at);
@@ -184,7 +233,7 @@ function buildDynamics(variants) {
         last.heads.push(dep.head);
       }
     }
-    for (const ref of dynamicRefs) ref.origins = varOrigins(variant, ref.at, ref.selTerms);
+    for (const ref of dynamicRefs) ref.origins = varOrigins(variant, ref.at, ref.selTerms, variant.orderedBody);
     const causes = new Map();
     for (let i = dynamicRefs.length - 1; i >= 0; i -= 1) {
       const ref = dynamicRefs[i];
@@ -227,6 +276,9 @@ function checkSelfPath(variant, adj, causeOf) {
 /** Every recursion error of `program`, in location order: one per rule that can reach itself. */
 export function buildGraphErrors(program) {
   const { variants, heads } = buildNodes(program);
+  for (const variant of variants) {
+    variant.orderedBody = sourceOrder(variant.rule.body ?? [], variant.rule, variant.module);
+  }
   const adj = buildEdges(variants, heads);
   buildDynamics(variants);
   const causeOf = (from, to) => from.causes.get(to) ?? null;

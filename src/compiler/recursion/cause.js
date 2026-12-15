@@ -28,11 +28,8 @@ export function causeConditions(refTerms, targetTerms, positions) {
     const term = refTerms[pos];
     const value = targetTerms[pos];
     const at = conds.findIndex((cond) => termsEqual(cond.term, term));
-    if (at < 0) {
-      conds.push({ pos, term, value });
-    } else if (!termsEqual(conds[at].value, value)) {
-      return { conds: null, ok: false };
-    }
+    if (at < 0) conds.push({ pos, term, value });
+    else if (!termsEqual(conds[at].value, value)) return { conds: null, ok: false };
   }
   return { conds, ok: true };
 }
@@ -45,8 +42,8 @@ function admittedKinds(type) {
     const current = stack.pop();
     if (current === null || current === undefined) return null;
     if (current.kind === 'any') {
-      if (!current.of || current.of.length === 0) return null;
-      for (const member of current.of) stack.push(member);
+      if (!current.of?.length) return null;
+      stack.push(...current.of);
       continue;
     }
     kinds.add(current.kind);
@@ -61,8 +58,7 @@ export function builtinMayReturn(name, value) {
   const kinds = admittedKinds(entry.decl.result);
   if (kinds === null) return true;
   const kind = typeName(value);
-  if (kind !== 'null' && kind !== 'boolean' && kind !== 'number' && kind !== 'string') return true;
-  return kinds.has(kind);
+  return ['null', 'boolean', 'number', 'string'].includes(kind) ? kinds.has(kind) : true;
 }
 
 /** Whether `term` is a ref rooted at `root` (`input` or `data`). */
@@ -73,10 +69,7 @@ function isRootRef(term, root) {
 /** The constant prefix of `term` as terms: the head and the scalar segments ahead of the first dynamic one. */
 function constPrefixTerms(term) {
   const terms = [term.head];
-  for (const seg of term.path) {
-    if (seg.kind !== 'Scalar') break;
-    terms.push(seg);
-  }
+  for (const seg of term.path) { if (seg.kind !== 'Scalar') break; terms.push(seg); }
   return terms;
 }
 
@@ -102,26 +95,53 @@ function resolveOrigin(name, depth, ctx) {
   if (depth > ctx.bodyLength) return null;
   if (ctx.outputs.has(name)) return { kind: 'builtin', builtin: ctx.outputs.get(name) };
   if (ctx.bindings.has(name)) {
-    const term = ctx.bindings.get(name);
-    if (term.kind === 'Var') return resolveOrigin(term.name, depth + 1, ctx);
-    if (term.kind === 'Call') {
-      // OPA hoists a nested call out of the equality before varOrigins runs, so the variable is the call's
-      // output; here the call is still nested, and its builtin is the origin all the same.
-      const called = callName(term);
-      if (called !== null && catalogueEntry(called) !== undefined) {
-        return { kind: 'builtin', builtin: called };
-      }
-    }
-    if (term.kind === 'Ref') {
-      if (isRootRef(term, 'input')) return { kind: 'input', refTerms: constPrefixTerms(term) };
-      if (isRootRef(term, 'data')) return { kind: 'rule', refTerms: constPrefixTerms(term) };
-      if (term.path.length === 1 && term.path[0].kind !== 'Scalar') {
-        const found = collectionValue(term.head, ctx, depth);
-        if (found.ok) return { kind: 'collection', collection: found.value };
-      }
-    }
+    const found = resolveBindingOrigin(ctx.bindings.get(name), depth, ctx);
+    if (found !== undefined) return found;
+    // A ref value with no origin of its own (e.g. x := xs[0]): the head may still name the variable.
   }
+  if (ctx.some.has(name)) return resolveSomeOrigin(ctx.some.get(name), depth, ctx);
   if (ctx.head.has(name)) return { kind: ctx.head.get(name) };
+  return null;
+}
+
+/** Where an equality-bound variable's value comes from: a chained var, a builtin call, or a ref. */
+function resolveBindingOrigin(term, depth, ctx) {
+  if (term.kind === 'Var') return resolveOrigin(term.name, depth + 1, ctx);
+  if (term.kind === 'Call') {
+    // OPA hoists a nested call out of the equality before varOrigins runs, so the variable is the call's output.
+    const called = callName(term);
+    return called !== null && catalogueEntry(called) !== undefined ? { kind: 'builtin', builtin: called } : null;
+  }
+  if (term.kind === 'Ref') return resolveRefOrigin(term, depth, ctx);
+  return null;
+}
+
+/** Where a ref value comes from: input, another rule, or a collection it indexes into (`undefined`: none). */
+function resolveRefOrigin(term, depth, ctx) {
+  if (isRootRef(term, 'input')) return { kind: 'input', refTerms: constPrefixTerms(term) };
+  if (isRootRef(term, 'data')) return { kind: 'rule', refTerms: constPrefixTerms(term) };
+  if (term.path.length === 1 && term.path[0].kind !== 'Scalar') {
+    const found = collectionValue(term.head, ctx, depth);
+    return found.ok ? { kind: 'collection', collection: found.value } : undefined;
+  }
+  return undefined;
+}
+
+/** Where a `some x in domain` variable comes from: the domain, as OPA rewrites it to equalities. */
+function resolveSomeOrigin(domain, depth, ctx) {
+  if (domain.kind === 'Var') return resolveOrigin(domain.name, depth + 1, ctx);
+  if (domain.kind === 'Ref') {
+    if (isRootRef(domain, 'input') || isRootRef(domain, 'data')) {
+      return { kind: isRootRef(domain, 'input') ? 'input' : 'rule', refTerms: constPrefixTerms(domain) };
+    }
+    if (domain.path.length === 1 && domain.path[0].kind !== 'Scalar') {
+      const found = collectionValue(domain.head, ctx, depth);
+      return found.ok ? { kind: 'collection', collection: found.value } : null;
+    }
+    return null;
+  }
+  const found = groundValue(domain);
+  if (found.ok && (isArray(found.value) || isSet(found.value) || isObject(found.value))) return { kind: 'collection', collection: found.value };
   return null;
 }
 
@@ -139,21 +159,28 @@ function scanHeadOrigins(rule) {
 }
 
 /** An equality's bindings, first wins: a variable on either side is bound to the other side. */
-function recordEquality(term, bindings) {
+function recordEquality(term, bindings, some) {
   const [left, right] = term.args;
-  if (left.kind === 'Var' && !bindings.has(left.name)) bindings.set(left.name, right);
-  if (right.kind === 'Var' && !bindings.has(right.name)) bindings.set(right.name, left);
+  if (left.kind === 'Var' && !bindings.has(left.name) && !some.has(left.name)) bindings.set(left.name, right);
+  if (right.kind === 'Var' && !bindings.has(right.name) && !some.has(right.name)) bindings.set(right.name, left);
+}
+
+/** A `some x in domain` / `some k, v in domain` ahead of the ref: each var ranges over the domain. */
+function recordSomeIn(literal, some, bindings) {
+  for (const term of [literal.value, literal.key]) {
+    if (term?.kind === 'Var' && !some.has(term.name) && !bindings.has(term.name)) some.set(term.name, literal.domain);
+  }
 }
 
 /** One body literal's contribution to `bindings` and `outputs`: an equality binds, a builtin call outputs. */
-function scanLiteral(literal, bindings, outputs) {
+function scanLiteral(literal, bindings, outputs, some) {
   if (literal.negated || (literal.with ?? []).length > 0) return;
   if (literal.kind !== 'Expr') return;
   const term = literal.term;
   if (term.kind !== 'Call') return;
   const name = callName(term);
   if (name !== null && (name === 'assign' || name === 'eq' || name === 'equal') && term.args.length === 2) {
-    recordEquality(term, bindings);
+    recordEquality(term, bindings, some);
     return;
   }
   if (term.target?.kind !== 'builtin' || name === null) return;
@@ -164,18 +191,25 @@ function scanLiteral(literal, bindings, outputs) {
 }
 
 /** The bindings and builtin outputs of `rule`'s body ahead of `at`, and the origins its head gives its vars. */
-function scanOrigins(rule, at) {
-  const body = rule.body ?? [];
+function scanOrigins(rule, at, body) {
+  const ordered = body ?? rule.body ?? [];
   const bindings = new Map();
   const outputs = new Map();
-  const limit = Math.min(at, body.length);
-  for (let i = 0; i < limit; i += 1) scanLiteral(body[i], bindings, outputs);
-  return { bindings, outputs, head: scanHeadOrigins(rule), bodyLength: body.length };
+  const some = new Map();
+  const limit = Math.min(at, ordered.length);
+  for (let i = 0; i < limit; i += 1) {
+    if (ordered[i].kind === 'SomeIn') {
+      recordSomeIn(ordered[i], some, bindings);
+      continue;
+    }
+    scanLiteral(ordered[i], bindings, outputs, some);
+  }
+  return { bindings, outputs, some, head: scanHeadOrigins(rule), bodyLength: ordered.length };
 }
 
 /** Where the variables of `selTerms` come from in `variant`'s rule ahead of `at`, each by name. */
-export function varOrigins(variant, at, selTerms) {
-  const ctx = scanOrigins(variant.rule, at);
+export function varOrigins(variant, at, selTerms, body) {
+  const ctx = scanOrigins(variant.rule, at, body);
   const origins = new Map();
   for (let i = 1; i < selTerms.length; i += 1) {
     const term = selTerms[i];

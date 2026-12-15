@@ -2,9 +2,11 @@
 // orderedVarBindings, varBinding, termValues, refValues and expandRefVars): a variable bound to constants ahead
 // of a ref narrows the ref to the rules those constants select, so the edge is static; anything else leaves the
 // ref dynamic. A term is constant only when it is ground — a variable inside a collection is not resolved into
-// it, exactly as OPA's termValues falls back on ast.IsConstant.
+// it, exactly as OPA's termValues falls back on ast.IsConstant. `some x in domain` counts as a binding too:
+// OPA rewrites it to equalities before checkRecursion, so the value var ranges over the domain's members and
+// the key var over its keys; a bare `x in domain` does not bind for narrowing (it stays a call).
 
-import { isInteger, toBigInt } from '../../core/number.js';
+import { isInteger, num, toBigInt } from '../../core/number.js';
 import { textOf } from '../../core/text.js';
 import { arrayOf, equal, isArray, isNumber, isObject, isSet, objectOf, setOf } from '../../core/value.js';
 
@@ -123,10 +125,36 @@ export function callName(term) {
   return null;
 }
 
+/** The keys of `value` a key variable ranges over: array indices, object keys, set members. */
+function domainKeys(value) {
+  if (isArray(value)) return value.map((_, i) => num(i));
+  if (isObject(value)) return value.entries().map(([key]) => key);
+  if (isSet(value)) return [...value.values()];
+  return null;
+}
+
+/** The bindings `some x in domain` / `some k, v in domain` gives, or [] when the domain does not resolve. */
+function someInBindings(literal, known) {
+  const domain = termValues(literal.domain, known);
+  if (!domain.ok) return [];
+  const out = [];
+  if (literal.value?.kind === 'Var') {
+    const members = [];
+    for (const value of domain.values) members.push(...(valueMembers(value) ?? []));
+    out.push({ name: literal.value.name, values: members });
+  }
+  if (literal.key?.kind === 'Var') {
+    const keys = [];
+    for (const value of domain.values) keys.push(...(domainKeys(value) ?? []));
+    out.push({ name: literal.key.name, values: keys });
+  }
+  return out;
+}
+
 /**
  * The variable bindings of `body`, in order: the first equality ahead of each expression, and only where the
  * other side resolves from the bindings ahead of it — a binding a later expression would have to provide first
- * does not narrow an earlier ref.
+ * does not narrow an earlier ref. `some x in domain` binds the same way, over the domain's members.
  */
 export function orderedBindings(body) {
   const bindings = [];
@@ -134,26 +162,44 @@ export function orderedBindings(body) {
   for (let i = 0; i < body.length; i += 1) {
     const literal = body[i];
     if (literal.negated || (literal.with ?? []).length > 0) continue;
-    if (literal.kind !== 'Expr') continue;
-    const term = literal.term;
-    if (term.kind !== 'Call' || term.args?.length !== 2) continue;
-    const name = callName(term);
-    if (name !== 'assign' && name !== 'eq' && name !== 'equal') continue;
-    const [left, right] = term.args;
-    let found = null;
-    if (left.kind === 'Var') {
-      const values = termValues(right, known);
-      if (values.ok) found = [left.name, values.values];
+    if (literal.kind === 'SomeIn') {
+      addSomeIn(literal, i, known, bindings);
+      continue;
     }
-    if (found === null && right.kind === 'Var') {
-      const values = termValues(left, known);
-      if (values.ok) found = [right.name, values.values];
-    }
+    const found = equalityBinding(literal, known);
     if (found === null || known.has(found[0])) continue;
     known.set(found[0], found[1]);
     bindings.push({ index: i, name: found[0], values: found[1] });
   }
   return bindings;
+}
+
+/** The `some x in domain` / `some k, v in domain` bindings of one literal, first wins. */
+function addSomeIn(literal, i, known, bindings) {
+  for (const found of someInBindings(literal, known)) {
+    if (known.has(found.name)) continue;
+    known.set(found.name, found.values);
+    bindings.push({ index: i, name: found.name, values: found.values });
+  }
+}
+
+/** The single binding an `x := value` / `x == value` / `x = value` literal gives, if any. */
+function equalityBinding(literal, known) {
+  if (literal.kind !== 'Expr') return null;
+  const term = literal.term;
+  if (term.kind !== 'Call' || term.args?.length !== 2) return null;
+  const name = callName(term);
+  if (name !== 'assign' && name !== 'eq' && name !== 'equal') return null;
+  const [left, right] = term.args;
+  if (left.kind === 'Var') {
+    const values = termValues(right, known);
+    if (values.ok) return [left.name, values.values];
+  }
+  if (right.kind === 'Var') {
+    const values = termValues(left, known);
+    if (values.ok) return [right.name, values.values];
+  }
+  return null;
 }
 
 /** The bindings ahead of `at`, as the values `known` gives each variable. */

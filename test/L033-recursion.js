@@ -152,6 +152,71 @@ test('refs in comprehensions and negations count, and refs in `with` values coun
   );
 });
 
+test('a body is read in source order: a binder ahead of the ref counts, however safety reorders it', () => {
+  // This tree's safety stage moves a ref ahead of a bare `in`, a negation or a call argument that mentions
+  // its variable; OPA's keeps the binder ahead, so the variable is bound there and the edge is dynamic.
+  assert.deepEqual(errorsOf(['package test\np if { x in ["q"]; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p")'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] in data.test.p refers to data.test.q if x is "q")'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { not x == "q"; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p")'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] in data.test.p refers to data.test.q if x is "q")'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { f(x); y := data.test[x] }\nq if p\nf("q") := 1'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p")'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] in data.test.p refers to data.test.q if x is "q")'),
+  ]);
+  // A binder after the ref does not count: the variable enumerates there.
+  assert.deepEqual(errorsOf(['package test\np if { y := data.test[x]; x in ["q"] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+});
+
+test('`some x in domain` narrows the ref to the domain, as OPA rewrites it to equalities', () => {
+  assert.deepEqual(errorsOf(['package test\np if { some x in ["q"]; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.q -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+  assert.deepEqual(
+    errorsOf(['package test\np if { some x in ["p", "r"]; y := data.test[x] }\nq if p\nr := 1'], 'data.test.p'),
+    [
+      recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p" (x is one of ["p", "r"]))'),
+    ],
+  );
+  assert.deepEqual(errorsOf(['package test\np if { some k, v in {"a": "q"}; y := data.test[v] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.q -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { some x in {"q", "r"}; y := data.test[x] }\nq if p\nr := 1'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.q -> data.test.p (data.test[x] refers to data.test.q if x is "q" (x is one of {"q", "r"}))'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] in data.test.p refers to data.test.q if x is "q" (x is one of {"q", "r"}))'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { xs := ["q"]; some x in xs; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.q -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { some x in input.arr; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p" (x comes from input.arr))'),
+    recursion('rule data.test.q may be recursive: data.test.q -> data.test.p -> data.test.q (data.test[x] in data.test.p refers to data.test.q if x is "q" (x comes from input.arr))'),
+  ]);
+  // Values that select no rule select nothing: no edge, no error.
+  assert.equal(run(['package test\np if { some x in ["a","b","c","d","e","f"]; y := data.test[x] }\nq if p'], 'data.test.p'), '[]');
+  assert.equal(run(['package test\np if { x := 1; y := data.test[x] }\nq if p'], 'data.test.p'), '[]');
+});
+
+test('a variable scoped to a comprehension or an `every` is not in scope outside it', () => {
+  assert.deepEqual(errorsOf(['package test\np if { xs := [1 | x := "q"]; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+  assert.deepEqual(errorsOf(['package test\np if { every x in ["q"] { x == "q" }; y := data.test[x] }\nq if p'], 'data.test.p'), [
+    recursion('rule data.test.p is recursive: data.test.p -> data.test.p'),
+    recursion('rule data.test.q is recursive: data.test.q -> data.test.p -> data.test.q'),
+  ]);
+});
+
 test('what precedes recursion: unsafe vars, undefined functions and conflicts win; kinds do not', () => {
   assert.deepEqual(errorsOf(['package test\np if { y := z; x := p }'], 'data.test.p'), [
     { code: 'rego_unsafe_var_error', message: 'var z is unsafe' },

@@ -10,11 +10,16 @@ the dependency follows back to itself.
 A ref selects a rule when no constant segment mismatches the rule's: a variable that enumerates (unbound,
 once in the ref) matches anything, so `p if data.test[x]` is a static edge; a variable bound ahead of the
 ref to constants narrows it to the rules those constants select (`x := "q"` before `data.test[x]` is a
-static edge to `q` alone); a variable from `input`, a rule, a collection or a builtin leaves the edge
-dynamic. A ref to a whole package depends on every rule under it. The graph has one node per definition
-and else variant (an else variant's name is its head rule's), and an edge to a head reaches the head and
-every else variant of it. When a rule can reach itself by a static path, that path is reported, however
-long; only when no static path exists is the dynamic path reported with its cause.
+static edge to `q` alone, and so is `some x in ["q"]`, whose value var ranges over the domain's members);
+a variable from `input`, a rule, a collection or a builtin leaves the edge dynamic. A ref to a whole package
+depends on every rule under it. The graph has one node per definition and else variant (an else variant's
+name is its head rule's), and an edge to a head reaches the head and every else variant of it. When a rule
+can reach itself by a static path, that path is reported, however long; only when no static path exists is
+the dynamic path reported with its cause. A body is read in source order, not the safety stage's: this
+tree's safety stage moves a ref ahead of a bare `in`, a negation or a call argument that mentions its
+variable, while OPA's keeps the binder ahead, so the order is recovered from the rule's text. A variable
+that only appears inside a comprehension or an `every` body is not in scope outside it, as OPA renames
+those apart; a bare `x in domain` binds nothing for narrowing, unlike `some x in domain`.
 
 The cause is the first dynamic edge on the path, as OPA prints it: the ref, truncated to the rule it may
 reach, and the rule it may reach — ` (data.test[x] refers to data.test.p if x is "p")`, with ` in <rule>`
@@ -34,8 +39,7 @@ precede it — a program that is both recursive and `count(1)` is a recursion er
 checked before types — so the review that swallows the modules stage's reduced recursion error runs the
 conflicts check alone and leaves the rest to their own stages. The stage ignores the query (OPA checks
 recursion of the modules, and the safety stage already calls it with an empty query when the query is
-unsafe); a rule's body is read in the safety stage's order, which is the order OPA's safety reordering
-leaves.
+unsafe).
 
 Files: `src/compiler/recursion.js` registers the stage and the review;
 `src/compiler/recursion/graph.js` builds the graph and reports each rule that reaches itself;
