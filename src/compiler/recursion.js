@@ -1,13 +1,32 @@
-// L033-recursion: Recursion: rules and functions that depend on themselves, rego_recursion_error. Its row is in
-// DESIGN.md "Leaves". The seed's stub: what it exports throws this leaf's not-implemented RegoError; the leaf's pull
-// request replaces it whole. It registers nothing: a compile stage is registered by its leaf's implementation, never
-// by a stub, so the seed compiles without it (DESIGN.md "Compile stages").
+// L033-recursion: the `recursion` stage (DESIGN.md "Compile stages"): a rule that depends on itself — directly
+// or through other rules, statically or through a variable that may hold its name — is a compile error, one per
+// rule, in location order, as OPA v1.23.0's checkRecursion reports them.
+//
+// The modules stage reports recursion with a reduced check, and the conflicts stage never runs for a program
+// the modules stage rejects: so the review below runs the conflicts check in OPA's order — conflicts before
+// recursion — and swallows the modules error, so the real recursion stage reports the recursion. The calls and
+// refs families do not run here: OPA reports the recursion before them (a program that is both recursive and
+// `count(1)` is a recursion error in OPA, not a kinds error), so they are left for the modules stage, which
+// reaches them when there is no recursion.
 
-import { notImplemented } from '../core/errors.js';
+import { onStageError } from '../core/compile.js';
+import { CODES, compileErrors } from '../core/errors.js';
+import { defineStage } from '../core/registry.js';
+import { buildGraphErrors } from './recursion/graph.js';
+import { checkRuleConflicts } from './rule-conflicts.js';
 
-const LEAF = 'L033-recursion';
-
-// checkRecursion(program): the `recursion` stage: every cycle of the rule graph reported.
-export function checkRecursion() {
-  return notImplemented(LEAF);
+/** The `recursion` stage: every rule that can reach itself is reported, in location order. */
+export function checkRecursion(program) {
+  if (program.tree === null || program.tree === undefined) return;
+  const errors = buildGraphErrors(program);
+  if (errors.length > 0) throw compileErrors(errors.map(({ code, message }) => ({ code, message })));
 }
+
+defineStage('recursion', checkRecursion);
+
+onStageError((stage, error, program) => {
+  if (stage !== 'modules' || error?.code !== CODES.recursion) return false;
+  if (program.tree === null || program.tree === undefined) return false;
+  checkRuleConflicts(program);
+  return true;
+});
